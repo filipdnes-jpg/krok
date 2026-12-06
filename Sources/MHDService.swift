@@ -37,12 +37,30 @@ actor MHDService {
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.setValue(baseURL + "/", forHTTPHeaderField: "Referer")
         req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
-        req.setValue("CestaDomov/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Krok/1.3", forHTTPHeaderField: "User-Agent")
         return req
     }
 
+    /// GET a pri chybe servera (4xx/5xx) ešte POST – niektoré R&G weby volajú tieto adresy cez POST.
     private func fetch(_ path: String) async throws -> Data {
+        do {
+            return try await fetchOnce(path, method: "GET")
+        } catch MHDError.http(let code) where code >= 400 {
+            do {
+                return try await fetchOnce(path, method: "POST")
+            } catch MHDError.http(let code2) {
+                throw MHDError.http(code2 == code ? code : code2)
+            }
+        }
+    }
+
+    private func fetchOnce(_ path: String, method: String) async throws -> Data {
         var req = try request(path)
+        if method == "POST" {
+            req.httpMethod = "POST"
+            req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = (URLComponents(string: path)?.percentEncodedQuery ?? "").data(using: .utf8)
+        }
         let data: Data
         let response: URLResponse
         do {
@@ -60,6 +78,57 @@ actor MHDService {
             throw MHDError.http(http.statusCode)
         }
         return data
+    }
+
+    // MARK: - Diagnostika
+
+    struct ProbeResult { let label: String; let status: Int; let contentType: String; let bytes: Int; let snippet: String }
+
+    /// Surový dopyt na server DPMŽ – pre obrazovku Diagnostika.
+    func probe(_ path: String, method: String) async -> ProbeResult {
+        let label = "\(method) \(path)"
+        do {
+            var req = try request(path)
+            if method == "POST" {
+                req.httpMethod = "POST"
+                req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+                req.httpBody = (URLComponents(string: path)?.percentEncodedQuery ?? "").data(using: .utf8)
+            }
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let http = resp as? HTTPURLResponse
+            let text = String(decoding: data.prefix(1500), as: UTF8.self)
+            return ProbeResult(label: label, status: http?.statusCode ?? 0,
+                               contentType: http?.value(forHTTPHeaderField: "Content-Type") ?? "",
+                               bytes: data.count, snippet: text)
+        } catch {
+            return ProbeResult(label: label, status: -1, contentType: "", bytes: 0, snippet: error.localizedDescription)
+        }
+    }
+
+    /// Adresy typu „Home/…“ nájdené v úvodnej stránke a jej skriptoch (zisťujeme, ako web naozaj volá server).
+    func discoverEndpoints() async -> [String] {
+        guard let home = try? await fetchOnce("/", method: "GET") else { return ["(úvodná stránka sa nenačítala)"] }
+        var sources = [String(decoding: home, as: UTF8.self)]
+        let html = sources[0]
+        let srcRegex = try? NSRegularExpression(pattern: "src=\"([^\"]+\\.js[^\"]*)\"")
+        let matches = srcRegex?.matches(in: html, range: NSRange(html.startIndex..., in: html)) ?? []
+        for m in matches.prefix(12) {
+            guard let r = Range(m.range(at: 1), in: html) else { continue }
+            var src = String(html[r])
+            if src.hasPrefix("http") {
+                guard src.contains("dpmz") else { continue }
+                if let u = URL(string: src) { src = u.path + (u.query.map { "?" + $0 } ?? "") }
+            } else if !src.hasPrefix("/") { src = "/" + src }
+            if let js = try? await fetchOnce(src, method: "GET") { sources.append(String(decoding: js, as: UTF8.self)) }
+        }
+        let epRegex = try? NSRegularExpression(pattern: "/?(Home|Api|api)/[A-Za-z_]+")
+        var found = Set<String>()
+        for text in sources {
+            for m in epRegex?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? [] {
+                if let r = Range(m.range, in: text) { found.insert(String(text[r])) }
+            }
+        }
+        return found.sorted()
     }
 
     // MARK: - Zastávky
@@ -86,8 +155,17 @@ actor MHDService {
             return stops
         }
         do {
-            let data = try await fetch("/Home/GetMapBusStopList")
-            let stops = try Self.parseStops(data)
+            var data = Data()
+            var stops: [MHDStop] = []
+            var lastError: Error = MHDError.unexpectedFormat("zoznam zastávok")
+            for path in ["/Home/GetMapBusStopList", "/Home/GetMapBusStopList?q=&ttId=0"] {
+                do {
+                    data = try await fetch(path)
+                    stops = try Self.parseStops(data)
+                    if !stops.isEmpty { break }
+                } catch { lastError = error }
+            }
+            if stops.isEmpty { throw lastError }
             guard !stops.isEmpty else { throw MHDError.unexpectedFormat("prázdny zoznam zastávok") }
             try? data.write(to: cacheFile)
             stopsCache = stops

@@ -34,6 +34,12 @@ struct SettingsView: View {
                     Text("Odhad jazdy MHD sa použije, keď sa nepodarí zistiť presný príchod spoja na cieľovú zastávku (vtedy je čas označený ~).")
                 }
 
+                Section {
+                    NavigationLink("Diagnostika") { DiagnosticsView() }
+                } footer: {
+                    Text("Otestuje spojenie so servermi DPMŽ a vlakov priamo z telefónu.")
+                }
+
                 Section("Zdroje dát (pokročilé)") {
                     TextField("DPMŽ", text: $s.dpmzBaseURL)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
